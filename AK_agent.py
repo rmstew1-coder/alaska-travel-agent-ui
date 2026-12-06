@@ -10,7 +10,7 @@ import pandas as pd
 from collections import Counter
 from datetime import date, datetime, timedelta
 from html import escape, unescape
-from typing import TypedDict, List, Dict, Any, Iterable
+from typing import TypedDict, List, Dict, Any, Iterable, Callable
 from urllib.parse import urlsplit, urlunsplit
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, model_validator
@@ -399,6 +399,114 @@ def _format_date_range(start: date, end: date) -> str:
     return f"{start.strftime('%B')} {start.day}–{end.strftime('%B')} {end.day}"
 
 
+def _excursion_overlap_notes(excursion: dict, all_excursions: list[dict]) -> list[str]:
+    title = " ".join(re.findall(r"[a-z0-9]+", excursion["excursion_title"].casefold()))
+    notes = []
+
+    def matching_peers(
+        predicate: Callable[[str], bool],
+        same_location: bool = False,
+        cruise_only: bool = False,
+    ) -> list[dict]:
+        return [
+            other
+            for other in all_excursions
+            if other is not excursion
+            and (not same_location or other["location_name"] == excursion["location_name"])
+            and (not cruise_only or other["phase"] == "Cruise Port")
+            and predicate(
+                " ".join(
+                    re.findall(r"[a-z0-9]+", other["excursion_title"].casefold())
+                )
+            )
+        ]
+
+    if "whale" in title:
+        peers = matching_peers(
+            lambda other_title: "whale" in other_title,
+            cruise_only=True,
+        )
+        if peers:
+            places = ", ".join(sorted({other["location_name"] for other in peers}))
+            notes.append(
+                f"Similar whale-watching option also appears at {places}; "
+                "same activity type, different port and waters."
+            )
+
+    if "bear" in title:
+        peers = matching_peers(
+            lambda other_title: "bear" in other_title,
+            same_location=True,
+        )
+        if peers:
+            places = ", ".join(sorted({other["location_name"] for other in peers}))
+            notes.append(
+                f"Similar bear-viewing option also appears at {places}; "
+                "compare tour route and cultural focus to avoid repeating the same theme."
+            )
+
+    if "glacier" in title:
+        peers = matching_peers(
+            lambda other_title: "glacier" in other_title,
+            same_location=True,
+        )
+        if peers:
+            places = ", ".join(sorted({other["location_name"] for other in peers}))
+            notes.append(
+                f"Related glacier-focused options are also listed for {places}; "
+                "access and activity level differ."
+            )
+
+    if "white pass" in title:
+        peers = matching_peers(
+            lambda other_title: "white pass" in other_title,
+            same_location=True,
+        )
+        if peers:
+            notes.append(
+                "Same White Pass rail corridor as the other Summit option; "
+                "the main difference is standard versus steam service."
+            )
+    elif "yukon" in title and "rail" in title:
+        peers = matching_peers(
+            lambda other_title: "white pass" in other_title,
+            same_location=True,
+        )
+        if peers:
+            notes.append(
+                "Shares a rail element with the White Pass options, but adds "
+                "a longer cross-border bus-and-rail itinerary."
+            )
+
+    if any(term in title for term in ("sportfishing", "fishing charter", "salmon charter", "halibut")):
+        peers = matching_peers(
+            lambda other_title: any(
+                term in other_title
+                for term in ("sportfishing", "fishing charter", "salmon charter", "halibut")
+            )
+        )
+        if peers:
+            places = ", ".join(sorted({other["location_name"] for other in peers}))
+            notes.append(
+                f"Fishing-charter option also appears at {places}; different port "
+                "and target species."
+            )
+    elif "crab fisherman" in title:
+        peers = matching_peers(
+            lambda other_title: any(
+                term in other_title
+                for term in ("sportfishing", "fishing charter", "salmon charter", "halibut")
+            )
+        )
+        if peers:
+            notes.append(
+                "Related marine/fishing theme to the Ketchikan charter, but this is "
+                "a viewing-and-demonstration tour rather than a catch-fishing charter."
+            )
+
+    return notes
+
+
 def planner_node(state: PlannerState) -> dict:
     cfg = normalize_trip_config(state["config"])
     l_cfg = cfg["lodging_config"]
@@ -587,6 +695,19 @@ HTML_CSS = """
   th, td { border: 1px solid #d1d5db; padding: 9px 10px; text-align: left; vertical-align: top; }
   th { background: #0f2942; color: #ffffff; }
   tr:nth-child(even) { background: #f9fafb; }
+  .table-wrap { overflow-x: auto; }
+  .excursion-overview { min-width: 680px; table-layout: fixed; }
+  .excursion-overview th:nth-child(1) { width: 15%; }
+  .excursion-overview th:nth-child(2) { width: 24%; }
+  .excursion-overview th:nth-child(3) { width: 31%; }
+  .excursion-overview th:nth-child(4) { width: 30%; }
+  .excursion-overview td { overflow-wrap: anywhere; }
+  @media (max-width: 1000px) {
+    .excursion-overview th:nth-child(1) { width: 18%; }
+    .excursion-overview th:nth-child(2) { width: 26%; }
+    .excursion-overview th:nth-child(3),
+    .excursion-overview th:nth-child(4) { width: 28%; }
+  }
   ul { margin-top: 6px; padding-left: 22px; }
   li { margin-bottom: 4px; }
   hr { border: 0; border-top: 1px solid #e5e7eb; margin: 28px 0; }
@@ -799,14 +920,41 @@ def export_node(state: PlannerState) -> dict:
     # 4. Standalone Excursions & Fishing Guide
     e_lines = [
         f"# 🧭 Alaska 2027 Excursions, Fishing & Land Activities Guide ({plan['group_size']} Adults)",
-        f"*Run: `{run_tag}` — Chronological activities with booking details and verified reservation links.*\n",
-        "| Date | Phase | Port / Hub | Excursion / Activity | Booking Channel | Est. Per Person | Est. Group (5) | Top Pick? |",
-        "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | :---: |"
+        f"*Run: `{run_tag}` — Cruise-port options are compared below; full details for cruise and land activities follow.*\n",
+        "## 🛳️ Cruise-Port Excursion Comparison\n",
+        "*The rationale explains the advisor pick or why an option remains an alternative. Similarity notes flag overlapping activity types, not necessarily identical tours.*\n",
+        "<div class='table-wrap'>",
+        "<table class='excursion-overview'>",
+        "<thead><tr><th>Port / date</th><th>Excursion</th><th>Advisor assessment</th><th>Similar / overlapping option</th></tr></thead>",
+        "<tbody>",
     ]
     excursions = sorted(plan["deep_excursions_guide"], key=lambda ex: ex["activity_date"])
-    for ex in excursions:
-        star = "⭐ YES" if ex["is_top_advisor_pick"] else "Option"
-        e_lines.append(f"| {ex['activity_date']} | {ex['phase']} | {ex['location_name']} | **{ex['excursion_title']}** | {ex['booking_channel']} | ${ex['est_per_person_usd']:,.0f} | ${ex['est_group_total_usd']:,.0f} | {star} |")
+    cruise_excursions = [
+        excursion for excursion in excursions
+        if excursion["phase"] == "Cruise Port"
+    ]
+    for ex in cruise_excursions:
+        if ex["is_top_advisor_pick"]:
+            reason = (ex["pros"] or ["Advisor-selected option"])[0]
+            decision = f"⭐ Top pick — {reason}"
+        else:
+            decision = f"Alternative — {ex['cons_and_logistics']}"
+        overlaps = _excursion_overlap_notes(ex, excursions)
+        overlap_summary = " ".join(overlaps) if overlaps else "No close overlap identified."
+        activity_date = ex["activity_date"]
+        if not isinstance(activity_date, date):
+            activity_date = date.fromisoformat(str(activity_date))
+        port_and_date = (
+            f"{escape(ex['location_name'], quote=False)}<br>"
+            f"{escape(activity_date.strftime('%B') + ' ' + str(activity_date.day), quote=False)}"
+        )
+        e_lines.append(
+            f"<tr><td>{port_and_date}</td>"
+            f"<td><strong>{escape(ex['excursion_title'], quote=False)}</strong></td>"
+            f"<td>{escape(decision.replace('|', '/'), quote=False)}</td>"
+            f"<td>{escape(overlap_summary.replace('|', '/'), quote=False)}</td></tr>"
+        )
+    e_lines.extend(["</tbody>", "</table>", "</div>\n"])
 
     current_loc = ""
     for ex in excursions:
@@ -816,6 +964,9 @@ def export_node(state: PlannerState) -> dict:
             e_lines.append(f"\n---\n## 📍 {loc_header}\n")
         badge = "⭐ **ADVISOR TOP PICK:** " if ex["is_top_advisor_pick"] else "🔹 **Alternative Option:** "
         e_lines.append(f"### {badge}{ex['excursion_title']}")
+        overlap_notes = _excursion_overlap_notes(ex, excursions)
+        if overlap_notes:
+            e_lines.append(f"- **Similar / overlapping activity:** {' '.join(overlap_notes)}")
         e_lines.append(f"- **Activity Date:** {ex['activity_date']}")
         e_lines.append(f"- **Booking Channel & Operator:** **{ex['booking_channel']}** ({ex['operator_examples']})")
         booking_url = ex.get("booking_url")
