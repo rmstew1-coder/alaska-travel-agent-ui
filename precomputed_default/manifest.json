@@ -1,0 +1,9 @@
+{
+  "fingerprint": "203f3830889a679f3b858158745383c4e8726da94d70fd1310d3237ec9bb14b6",
+  "run_tag": "Precomputed default itinerary",
+  "reports": {
+    "itinerary_html": "alaska_2027_itinerary.html",
+    "lodging_html": "alaska_2027_lodging_guide.html",
+    "excursions_html": "alaska_2027_excursions_guide.html"
+  }
+}

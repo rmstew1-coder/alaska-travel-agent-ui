@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import sys
 import yaml
@@ -8,14 +9,15 @@ import markdown
 import pandas as pd
 from collections import Counter
 from datetime import date, datetime, timedelta
-from html import escape
-from typing import TypedDict, List, Dict, Any
-from urllib.parse import urlsplit
+from html import escape, unescape
+from typing import TypedDict, List, Dict, Any, Iterable
+from urllib.parse import urlsplit, urlunsplit
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, model_validator
 from langchain_google_genai import ChatGoogleGenerativeAI
 from ddgs import DDGS
 from langgraph.graph import StateGraph, END
+from itinerary_config import normalize_trip_config
 
 load_dotenv()
 
@@ -38,11 +40,54 @@ CURATED_BOOKING_SOURCES = [
     ("Alaska Railroad - official reservations and rail tours", "https://www.alaskarailroad.com/"),
 ]
 
+
+def normalize_https_url(value: str | None) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = urlsplit(unescape(value.strip()))
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.casefold() != "https"
+        or not hostname
+        or parsed.username
+        or parsed.password
+    ):
+        return None
+
+    normalized_host = hostname.casefold()
+    if ":" in normalized_host and not normalized_host.startswith("["):
+        normalized_host = f"[{normalized_host}]"
+    if port and port != 443:
+        normalized_host = f"{normalized_host}:{port}"
+    normalized_path = parsed.path.rstrip("/")
+    return urlunsplit(
+        ("https", normalized_host, normalized_path, parsed.query, "")
+    )
+
+
+def match_verified_https_url(
+    candidate: str | None,
+    verified_urls: Iterable[str],
+) -> str | None:
+    candidate_key = normalize_https_url(candidate)
+    if candidate_key is None:
+        return None
+    for verified_url in verified_urls:
+        if normalize_https_url(verified_url) == candidate_key:
+            return verified_url.strip()
+    return None
+
+
 def load_trip_config(config_path: str = "trip_config.yaml") -> Dict[str, Any]:
     if not os.path.exists(config_path):
         raise FileNotFoundError(f"Configuration file not found: {config_path}")
     with open(config_path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        config = yaml.safe_load(f)
+    return normalize_trip_config(config)
 
 class FlightOption(BaseModel):
     origin_airport: str
@@ -53,12 +98,12 @@ class FlightOption(BaseModel):
 class TransitLegDetail(BaseModel):
     day_and_date: str = Field(description="Exact date (e.g., 'Mon, May 31, 2027')")
     transport_mode: str = Field(description="'Flight', 'Cruise', 'Motorcoach', 'Rental Minivan', 'Alaska Railroad', or 'Park Bus'")
-    coming_from: str = Field(description="Exact starting point (e.g., 'Whittier Cruise Terminal' or 'Anchorage Rail Depot')")
-    going_to: str = Field(description="Exact destination (e.g., 'Seward Harbor' or 'Denali Rail Depot')")
+    coming_from: str = Field(description="Exact starting point for this trip leg")
+    going_to: str = Field(description="Exact destination for this trip leg")
     leg_miles: int = Field(description="Exact distance in miles FOR THIS SPECIFIC LEG ONLY (0 for flights/cruise)")
     travel_duration: str = Field(description="Exact transit duration (e.g., '2 hrs 45 mins driving' or '8 hrs 15 mins on train')")
     schedule_window: str = Field(description="Departure and arrival times (e.g., 'Departs 8:20 AM -> Arrives 4:35 PM' or 'Flexible self-drive')")
-    rental_car_status: str = Field(description="e.g., 'No Car', 'Pick up 7-Pax Avis Minivan at Whittier Harbor (Day 1 of 4)', 'Active Van (Day 2 of 4)', 'Drop off Avis Van in Anchorage (Day 4 of 4)'")
+    rental_car_status: str = Field(description="Current rental-car state for this leg, including pickup, active rental day, drop-off, or no car")
     key_logistics_note: str = Field(description="One concise operational note (e.g., 'Whittier tunnel opens on the half-hour', 'Checked bags handled by rail')")
 
 class DeepLodgingOption(BaseModel):
@@ -82,7 +127,13 @@ class DetailedExcursionOption(BaseModel):
     excursion_title: str
     booking_channel: str
     operator_examples: str
-    booking_url: str = Field(description="Required HTTPS booking or reservation URL copied exactly from a research result")
+    booking_url: str | None = Field(
+        default=None,
+        description=(
+            "HTTPS booking URL copied exactly from the verified URL inventory, "
+            "or null when no relevant verified URL was found"
+        ),
+    )
     booking_details: str = Field(description="Specific steps for booking, including which operator or site to use, reservation timing, and relevant policies")
     duration_and_activity_level: str
     est_per_person_usd: float
@@ -134,6 +185,27 @@ class FullAlaskaPlan(BaseModel):
         self.per_person_land_cost_usd = round(self.land_grand_total_usd / max(self.group_size, 1), 2)
         return self
 
+
+def ground_plan_booking_urls(
+    plan: FullAlaskaPlan,
+    verified_urls: Iterable[str],
+) -> list[str]:
+    warnings = []
+    for excursion in plan.deep_excursions_guide:
+        if not excursion.booking_url:
+            continue
+        matched_url = match_verified_https_url(excursion.booking_url, verified_urls)
+        if matched_url is None:
+            warnings.append(
+                f"Removed an unverified booking URL for {excursion.location_name} "
+                f"({excursion.excursion_title}); no direct link is shown."
+            )
+            excursion.booking_url = None
+        else:
+            excursion.booking_url = matched_url
+    return warnings
+
+
 class PlannerState(TypedDict):
     config: Dict[str, Any]
     research_context: str
@@ -150,69 +222,164 @@ fallback_llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash", temperature=0.15
 resilient_planner_llm = primary_llm.with_fallbacks([fallback_llm])
 
 def research_node(state: PlannerState) -> dict:
-    print("🔍 Researching Avis Whittier pickup, mileage, Denali Star timetables, lodging & excursions...")
+    print("🔍 Researching active Alaska stops, transit, lodging & excursions...")
     queries = [
-        ("Avis Whittier Alaska cruise terminal hours minivan Anchorage", False),
-        ("Whittier to Seward driving distance miles Anton Anderson tunnel", False),
-        ("Alaska Railroad Denali Star timetable Anchorage Denali", False),
-        ("Seward Alaska 6 pack halibut charter rates license", False),
-        ("Seward Girdwood Denali Anchorage cabins lodges group rates", False),
-        ("official Ketchikan Alaska excursion operator booking Taquan Air bear viewing kayak fishing", True),
-        ("official Juneau Alaska whale watching glacier excursion operator booking", True),
-        ("official Skagway Alaska White Pass railway dog sled excursion booking", True),
-        ("official Icy Strait Point Alaska whale watching bear viewing zipline excursion booking", True),
-        ("official Seward Alaska fishing charter Kenai Fjords boat tour booking", True),
-        ("official Girdwood Anchorage Alaska Alyeska tram wildlife conservation center tour booking", True),
-        ("official Denali National Park tour transit bus reservation booking 2027", True),
-        ("official Anchorage Alaska tour booking Anchorage trolley cultural activities", True),
-        ("Alaska Railroad official Denali Star reservation booking", True),
+        ("Avis Alaska Whittier cruise terminal rental pickup Anchorage drop-off logistics", False),
     ]
+    config = normalize_trip_config(state["config"])
+    active_locations = config["excursions_config"]["locations"]
+    active_land_hubs = config["active_land_hubs"]
+    for location in active_locations:
+        name = location["name"]
+        region = location.get("region", "")
+        place_type = location.get("type", location.get("phase", ""))
+        queries.append(
+            (
+                f"official {name} {region} {place_type} Alaska excursion tour booking",
+                True,
+            )
+        )
+        if location.get("phase") != "Cruise Port":
+            queries.extend(
+                [
+                    (f"{name} Alaska lodging hotels cabins group booking", False),
+                    (f"{name} Alaska transportation transit route schedule", False),
+                ]
+            )
+    if any("denali" in hub.casefold() or "rail" in hub.casefold() for hub in active_land_hubs):
+        queries.append(("Alaska Railroad Denali Star official timetable booking", True))
+    for idea in config.get("traveler_added_excursion_ideas", []):
+        queries.append((f"official Alaska operator booking {idea} excursion", True))
+
     notes = []
+    research_errors = []
     booking_urls = []
     with DDGS() as ddgs:
         for q, is_booking_query in queries:
             try:
                 for r in ddgs.text(q, max_results=5):
-                    url = r.get("href") or r.get("url") or r.get("link")
-                    if not url:
+                    url = (r.get("href") or r.get("url") or r.get("link") or "").strip()
+                    normalized_url = normalize_https_url(url)
+                    if normalized_url is None:
                         continue
                     parsed_url = urlsplit(url)
-                    hostname = (parsed_url.hostname or "").lower()
-                    if (
-                        parsed_url.scheme != "https"
-                        or not hostname
-                        or hostname == "bing.com"
-                        or hostname.endswith((".bing.com", ".doubleclick.net"))
+                    hostname = (parsed_url.hostname or "").casefold()
+                    if hostname == "bing.com" or hostname.endswith(
+                        (".bing.com", ".doubleclick.net")
                     ):
                         continue
                     notes.append(f"[{q}] {r.get('title')} ({url}): {r.get('body')}")
                     if is_booking_query:
                         booking_urls.append(url)
                 time.sleep(0.8)
-            except Exception:
-                pass
+            except Exception as exc:
+                research_errors.append(
+                    f"Research query failed for {q!r}: {type(exc).__name__}: {exc}"
+                )
+    notes.extend(research_errors)
+    active_place_text = " ".join(
+        [
+            *active_land_hubs,
+            *(location["name"] for location in active_locations),
+        ]
+    ).casefold()
     for label, url in CURATED_BOOKING_SOURCES:
-        notes.append(f"[Verified booking source] {label}: {url}")
-        booking_urls.append(url)
+        source_area = label.split(" - ", 1)[0].casefold()
+        if source_area == "alaska railroad":
+            is_relevant = any(
+                "denali" in hub.casefold() or "rail" in hub.casefold()
+                for hub in active_land_hubs
+            )
+        else:
+            is_relevant = source_area in active_place_text
+        if is_relevant:
+            notes.append(f"[Verified booking source] {label}: {url}")
+            booking_urls.append(url)
+    unique_booking_urls = list(dict.fromkeys(booking_urls))
+    notes.append(
+        "VERIFIED HTTPS BOOKING URL INVENTORY:\n"
+        + (
+            "\n".join(f"- {url}" for url in unique_booking_urls)
+            if unique_booking_urls
+            else "- No verified booking URLs were returned for this run."
+        )
+    )
     return {
         "research_context": "\n".join(notes) or "No web research results were available.",
-        "verified_booking_urls": list(dict.fromkeys(booking_urls)),
+        "verified_booking_urls": unique_booking_urls,
     }
 
+
+def _hub_label_key(label: str) -> str:
+    without_via = re.sub(r"\bvia\b", " ", label.casefold())
+    return " ".join(re.findall(r"[a-z0-9]+", without_via))
+
+
+def _canonicalize_lodging_hub_labels(
+    lodging_options: list[DeepLodgingOption],
+    active_hubs: list[str],
+) -> None:
+    active_by_key: dict[str, list[str]] = {}
+    for hub in active_hubs:
+        key = _hub_label_key(hub)
+        if key:
+            active_by_key.setdefault(key, []).append(hub)
+
+    for option in lodging_options:
+        key = _hub_label_key(option.hub_city)
+        matches = active_by_key.get(key, []) if key else []
+        if len(matches) == 1:
+            option.hub_city = matches[0]
+
+
 def planner_node(state: PlannerState) -> dict:
-    cfg = state["config"]
+    cfg = normalize_trip_config(state["config"])
     l_cfg = cfg["lodging_config"]
     e_cfg = cfg["excursions_config"]
+    active_land_hubs = cfg["active_land_hubs"]
+    if not active_land_hubs:
+        raise ValueError("At least one active land hub is required to generate the itinerary.")
+
+    def format_required_location(stop: dict) -> str:
+        details = [stop["phase"]]
+        if stop.get("type"):
+            details.append(f"type: {stop['type']}")
+        if stop.get("region"):
+            details.append(f"region: {stop['region']}")
+        details.append(f"date window: {stop['date_window']}")
+        return (
+            f"- {stop['name']} ({'; '.join(details)}): "
+            f"exactly {e_cfg['options_per_port_or_hub']} options"
+        )
+
     required_excursion_locations = "\n".join(
-        f"- {stop['name']} ({stop['phase']}; {stop['date_window']}): exactly {e_cfg['options_per_port_or_hub']} options"
-        for stop in e_cfg["locations"]
+        format_required_location(stop) for stop in e_cfg["locations"]
     )
-    if not state["verified_booking_urls"]:
-        raise ValueError("Excursion research returned no HTTPS booking URLs; refusing to generate unverified links.")
-    print("🗺️  Building the primary itinerary, leg-by-leg transit tables, lodging & excursions...")
+    required_lodging_hubs = "\n".join(
+        f"- Exact hub_city `{hub}`: exactly {l_cfg['options_per_hub']} options"
+        for hub in active_land_hubs
+    )
+    traveler_changes = cfg.get("traveler_changes", {})
+
+    def format_change(key: str) -> str:
+        values = traveler_changes.get(key, [])
+        if not values:
+            return "None"
+        return ", ".join(
+            str(value.get("name", "")) if isinstance(value, dict) else str(value)
+            for value in values
+        )
+
+    print("🗺️  Building the itinerary from the active hubs and excursion locations...")
+    verified_url_inventory = state.get("verified_booking_urls", [])
+    verified_url_inventory_text = (
+        "\n".join(f"- {url}" for url in verified_url_inventory)
+        if verified_url_inventory
+        else "- No verified HTTPS booking URLs were returned."
+    )
 
     prompt = f"""
-    You are an elite, detail-obsessed Alaska travel logistics planner building a 16-calendar-day trip from May 23 through June 7, 2027
+    You are an expert, detail-obsessed Alaska travel logistics planner building a 16-calendar-day trip from May 23 through June 7, 2027
     for {cfg['group_size']} adults. Eliminate all ambiguity around where the group is coming from, where they are going,
     exact leg miles vs. total trip miles, and exact train/drive durations.
 
@@ -222,12 +389,30 @@ def planner_node(state: PlannerState) -> dict:
     - Cruise: {cfg['cruise_line_and_ship']} ({cfg['cruise_dates']}) — {cfg['cruise_details']}
     - Land Portion: {cfg['land_nights']} nights ({cfg['land_dates']}), flying home from {cfg['departure_airport_home']}
     - Rental Car Preference: {cfg['rental_car_company']} — {cfg['rental_car_notes']}
-    - Target Land Hubs: {', '.join(cfg['preferred_hubs'])}
+    - ACTIVE LAND HUBS (use these exact names): {', '.join(active_land_hubs)}
     - Lodging Config: {l_cfg['options_per_hub']} options per hub | Styles: {', '.join(l_cfg['preferred_styles'])} | Setup: {l_cfg['room_configuration']} | Tier: {l_cfg['tier_focus']} | Priorities: {' ; '.join(l_cfg['priorities'])}
+    - REQUIRED LODGING GROUPS:
+    {required_lodging_hubs}
+    Each `hub_city` must exactly equal one active hub above. Treat compound hubs as indivisible names: if `Anchorage via Girdwood` is active, do not split it into `Anchorage` or `Girdwood`; include those only if each is separately active. Do not create lodging groups for inactive or inferred sub-hubs.
     - Excursions Config: {e_cfg['options_per_port_or_hub']} options per port/hub | Interests: {', '.join(e_cfg['activity_interests'])} | Philosophy: {e_cfg['booking_philosophy']} | Pace: {e_cfg['pace_and_fitness']} | Fishing: {e_cfg.get('fishing_preferences', '')} | Splurges: {' ; '.join(e_cfg['splurge_candidates'])}
+    - ACTIVE EXCURSION LOCATIONS (only these locations receive excursion options):
+    {required_excursion_locations}
+
+    TRAVELER CHANGES:
+    - Added hubs: {format_change('added_hubs')}
+    - Removed hubs: {format_change('removed_hubs')}
+    - Added locations: {format_change('added_locations')}
+    - Removed locations: {format_change('removed_locations')}
+    - New excursion ideas: {', '.join(traveler_changes.get('excursion_ideas', [])) or 'None'}
+    - Removed excursion ideas: {', '.join(traveler_changes.get('removed_excursion_ideas', [])) or 'None'}
+    - Group notes: {traveler_changes.get('group_notes', '') or 'None'}
 
     RESEARCH CONTEXT:
     {state['research_context']}
+
+    VERIFIED HTTPS BOOKING URL INVENTORY:
+    {verified_url_inventory_text}
+    Use a URL only when it is relevant and copied exactly from this inventory. If there is no relevant verified URL, set `booking_url` to null and state that no verified direct link was found. Never invent a URL or reuse a URL for an unrelated location.
 
     MANDATORY MUST-HAVES:
     - {chr(10).join(cfg.get("must_haves", []))}
@@ -239,21 +424,18 @@ def planner_node(state: PlannerState) -> dict:
     - Cruise schedule: May 24 embark Vancouver; May 25 Inside Passage; May 26 Ketchikan; May 27 Juneau; May 28 Skagway; May 29 Glacier Bay and Icy Strait Point; May 30 Hubbard Glacier; May 31 disembark Whittier.
     - Each entry must state the date, phase, location, a concise but useful day's plan, and where the group sleeps that night. Do not combine dates into multi-day entries.
 
-    PRIMARY TRANSIT ROUTE:
-    - Mon May 31: Disembark Whittier, pick up a 7-passenger Avis minivan at Whittier Harbor, pass through the 9:00 AM Anton Anderson Tunnel window, and drive directly to Seward (~90 mi / 2h) for 2 nights (May 31-June 1).
-    - Tue June 1: Seward full day (6-pack halibut/rockfish charter for 5 adults). Active Avis van (Day 2 of 4).
-    - Wed June 2: Drive Seward -> Girdwood/Alyeska -> Anchorage (~127 mi / 3h). Stay in the Girdwood/Anchorage hub for 2 nights (June 2-3). Active Avis van (Day 3 of 4).
-    - Thu June 3: Sightseeing and return the Avis minivan in Anchorage (Day 4 of 4; include the one-way drop fee).
-    - Fri June 4: Board the Denali Star Train Anchorage -> Denali (8:20 AM - 4:35 PM, 237 rail mi, 2 nights: June 4-5).
-    - Sat June 5: Denali National Park transit/shuttle bus (car-free).
-    - Sun June 6: Board the Denali Star Train Denali -> Anchorage (12:30 PM - 8:00 PM, 237 rail mi, 1 night pre-flight).
-    - Mon June 7: Fly ANC -> Maryland ({cfg["home_airport"]}).
-    - Set `total_van_rental_days` = 4, `total_trip_driving_miles` = ~250, and `total_trip_rail_miles` = 474.
+    DYNAMIC LAND ITINERARY AND ROUTING:
+    - Keep the configured cruise schedule, land dates, total land-night count, group size, budget cap, rental-car preference, and non-location-specific pickup/drop-off logistics.
+    - Plan the land portion around every ACTIVE LAND HUB above, assigning realistic day order, dates, night counts, transit flow, lodging, and excursions/fishing options within the fixed land dates and total land nights.
+    - Order active hubs geographically and use feasible driving, rail, shuttle, or other configured transit. Preserve configured rental-car pickup/drop-off endpoints and duration when feasible.
+    - Route descriptions or named stops in the existing rental notes and must-haves are legacy preferences when they conflict with the active list: do not visit a removed location or recreate the former fixed route. Do not include removed locations in itinerary days, lodging, transit stops, or activities. Mention an inactive place only when it is an unavoidable transit endpoint required by the configured rental logistics, and do not treat it as a hub or overnight.
+    - Allocate overnight stays only among active hubs; do not recommend lodging for a removed location. Add any routing compromise or infeasible car constraint to `logistics_warnings`.
+    - Keep multi-night land hubs consolidated in the detailed itinerary. Provide exactly {l_cfg['options_per_hub']} lodging options for each required lodging group above, and no other lodging options. Group options together under their exact `hub_city`.
+    - Recalculate transit days, locations, driving/rail totals, and rental status from the selected route. Do not reuse stale mileage or route details from an earlier itinerary.
+
     TRANSIT LOG: For every movement, populate `coming_from`, `going_to`, `leg_miles` (for that leg only), `travel_duration`, `schedule_window`, and `rental_car_status`.
-    ITINERARY: Keep multi-night land hubs as single entries and provide {l_cfg['options_per_hub']} lodging options per hub.
-    EXCURSIONS: Return exactly {e_cfg['options_per_port_or_hub']} distinct activities for EACH required location below; do not reduce this to one top pick per location or merge locations:
-    {required_excursion_locations}
-    Every entry must use the exact location name above, have an `activity_date` within its `date_window`, and have a unique title for that location. Include a concrete operator, useful booking steps/policies/lead time, and an HTTPS booking URL copied exactly from the verified booking URLs in the research context. Never invent or omit a URL. Choose a different activity if the research has no booking URL for the proposed one.
+    EXCURSIONS: Return exactly {e_cfg['options_per_port_or_hub']} distinct activities for EACH active excursion location above; do not reduce this to one top pick per location or merge locations.
+    Every entry must use the exact location name above, have an `activity_date` within its `date_window`, and have a unique title for that location. Include a concrete operator and useful booking steps/policies/lead time. Use only a relevant HTTPS URL copied exactly from the verified inventory; if none is available, set `booking_url` to null and provide booking steps without a direct link.
     """
 
     result: FullAlaskaPlan = resilient_planner_llm.invoke(prompt)
@@ -272,24 +454,45 @@ def planner_node(state: PlannerState) -> dict:
         for stop in e_cfg["locations"]
         if excursion_counts[stop["name"]] != required_count
     ]
-    if incomplete_locations:
+    active_location_names = {stop["name"] for stop in e_cfg["locations"]}
+    unexpected_locations = sorted(set(excursion_counts) - active_location_names)
+    if incomplete_locations or unexpected_locations:
         raise ValueError(
-            f"Expected exactly {required_count} excursion options for each required location; "
-            f"invalid counts for: {', '.join(incomplete_locations)}."
+            f"Expected exactly {required_count} excursion options for each active location "
+            f"and none for inactive locations. Invalid counts for: "
+            f"{', '.join(incomplete_locations) or 'none'}; unexpected locations: "
+            f"{', '.join(unexpected_locations) or 'none'}."
         )
 
-    verified_urls = {url.rstrip("/") for url in state["verified_booking_urls"]}
-    for excursion in result.deep_excursions_guide:
-        parsed_url = urlsplit(excursion.booking_url)
-        if (
-            parsed_url.scheme != "https"
-            or not parsed_url.hostname
-            or excursion.booking_url.rstrip("/") not in verified_urls
-        ):
-            raise ValueError(
-                f"Excursion booking URL must be an HTTPS URL found in the research results: "
-                f"{excursion.excursion_title} ({excursion.booking_url})."
-            )
+    lodging_required_count = l_cfg["options_per_hub"]
+    if cfg.get("normalize_lodging_hub_names", False):
+        _canonicalize_lodging_hub_labels(
+            result.deep_lodging_guide,
+            active_land_hubs,
+        )
+    lodging_counts = Counter(item.hub_city for item in result.deep_lodging_guide)
+    incomplete_hubs = [
+        hub for hub in active_land_hubs
+        if lodging_counts[hub] != lodging_required_count
+    ]
+    unexpected_hubs = sorted(set(lodging_counts) - set(active_land_hubs))
+    if incomplete_hubs or unexpected_hubs:
+        raise ValueError(
+            f"Expected exactly {lodging_required_count} lodging options for each active hub "
+            f"and none for inactive hubs. Invalid counts for: "
+            f"{', '.join(incomplete_hubs) or 'none'}; unexpected hubs: "
+            f"{', '.join(unexpected_hubs) or 'none'}."
+        )
+    active_hub_order = {
+        hub: index for index, hub in enumerate(active_land_hubs)
+    }
+    result.deep_lodging_guide.sort(
+        key=lambda option: active_hub_order[option.hub_city]
+    )
+
+    result.logistics_warnings.extend(
+        ground_plan_booking_urls(result, verified_url_inventory)
+    )
     for stop in e_cfg["locations"]:
         titles = [
             item.excursion_title
@@ -336,7 +539,7 @@ def export_node(state: PlannerState) -> dict:
     cfg = state["config"]
     plan = state["plan_data"]
 
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H%M")
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
     run_tag = f"{timestamp}_{cfg['group_size']}pax_{cfg['land_nights']}nights"
     run_dir = os.path.join("outputs", run_tag)
     latest_dir = os.path.join("outputs", "latest")
@@ -416,7 +619,7 @@ def export_node(state: PlannerState) -> dict:
     # 2. Dedicated Transit, Driving & Rail Logistics Guide
     t_lines = [
         "# 🚐 Alaska 2027 Transit, Driving & Rail Logistics Guide",
-        f"*Run: `{run_tag}` — Primary route: Avis 7-Passenger Minivan (Whittier Direct -> Anchorage) + Round-Trip Denali Star Train.*\n",
+        f"*Run: `{run_tag}` — Active land hubs: {', '.join(cfg.get('active_land_hubs', cfg['preferred_hubs']))}.*\n",
         "## ⏱️ Leg-by-Leg Movement & Timetable Log\n",
         "*Note: **Leg Miles** shows the exact distance for that single point-to-point movement.*\n",
         "| Date | Mode | Coming From | Going To | Leg Miles | Duration | Schedule Window | Rental Car Status | Key Logistics Note |",
@@ -479,7 +682,7 @@ def export_node(state: PlannerState) -> dict:
         e_lines.append(f"- **Booking Channel & Operator:** **{ex['booking_channel']}** ({ex['operator_examples']})")
         booking_url = ex.get("booking_url")
         parsed_url = urlsplit(booking_url) if booking_url else None
-        if parsed_url and parsed_url.scheme in {"http", "https"} and parsed_url.hostname:
+        if parsed_url and parsed_url.scheme == "https" and parsed_url.hostname:
             operator_label = escape(ex["operator_examples"], quote=False)
             e_lines.append(f'- **Booking Link:** <a href="{escape(booking_url, quote=True)}" target="_blank" rel="noopener noreferrer">Book with {operator_label}</a>')
         else:
@@ -489,6 +692,13 @@ def export_node(state: PlannerState) -> dict:
         e_lines.append(f"- **Estimated Cost:** ~${ex['est_per_person_usd']:,.0f}/person (**${ex['est_group_total_usd']:,.0f}** group total)")
         e_lines.append(f"- **Pros & Highlights:** {' | '.join(ex['pros'])}")
         e_lines.append(f"- **Cons, Timing & Booking Tips:** {ex['cons_and_logistics']}\n")
+    if plan.get("logistics_warnings"):
+        e_lines.extend(
+            [
+                "\n---\n## ⚠️ Planning & Verification Notes\n",
+                *[f"- {warning}" for warning in plan["logistics_warnings"]],
+            ]
+        )
     save_html("\n".join(e_lines), "Alaska 2027 Excursions & Fishing Guide", exc_html, nav_links)
 
     # 5. Multi-Tab Excel Workbook
@@ -511,7 +721,14 @@ def export_node(state: PlannerState) -> dict:
     for fname in os.listdir(run_dir):
         shutil.copy2(os.path.join(run_dir, fname), os.path.join(latest_dir, fname))
 
-    return {"itinerary_html": itin_html, "transit_html": trans_html, "lodging_html": lodg_html, "excursions_html": exc_html, "xlsx_path": xlsx_file}
+    return {
+        "itinerary_html": itin_html,
+        "transit_html": trans_html,
+        "lodging_html": lodg_html,
+        "excursions_html": exc_html,
+        "xlsx_path": xlsx_file,
+        "run_tag": run_tag,
+    }
 
 workflow = StateGraph(PlannerState)
 workflow.add_node("research", research_node)

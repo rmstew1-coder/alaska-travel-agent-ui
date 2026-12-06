@@ -1,0 +1,10 @@
+ddgs
+langchain-google-genai
+langgraph
+Markdown
+openpyxl
+pandas
+pydantic
+python-dotenv
+PyYAML
+streamlit
