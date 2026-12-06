@@ -422,7 +422,7 @@ def planner_node(state: PlannerState) -> dict:
     - Return exactly one `daily_overview` entry for every calendar date from 2027-05-23 through 2027-06-07 inclusive (16 dates).
     - Include Vancouver pre-cruise travel, the May 24 embarkation, every cruise day and port, Whittier disembarkation, every land day, and the June 7 flight home.
     - Cruise schedule: May 24 embark Vancouver; May 25 Inside Passage; May 26 Ketchikan; May 27 Juneau; May 28 Skagway; May 29 Glacier Bay and Icy Strait Point; May 30 Hubbard Glacier; May 31 disembark Whittier.
-    - Each entry must state the date, phase, location, a concise but useful day's plan, and where the group sleeps that night. Do not combine dates into multi-day entries.
+    - Each entry must state the date, phase, location, a concise but useful day's plan, and where the group sleeps that night. Format `overnight` as the overnight city or vessel followed by the specific property when known (for example, `Seward — Seward Chinook Waterfront Lodge`); avoid generic values such as `Seward Lodging`. Repeat the same overnight value on every consecutive date spent at that stay. Do not combine dates into multi-day entries.
 
     DYNAMIC LAND ITINERARY AND ROUTING:
     - Keep the configured cruise schedule, land dates, total land-night count, group size, budget cap, rental-car preference, and non-location-specific pickup/drop-off logistics.
@@ -578,14 +578,38 @@ def export_node(state: PlannerState) -> dict:
         f"- **Travelers:** {plan['group_size']} Adults | **Trip dates:** May 23 – June 7, 2027 (16 calendar days)",
         f"- **Entire Land Trip Totals:** **{plan['total_trip_driving_miles']} driving miles** ({plan['total_van_rental_days']} van rental days) + **{plan['total_trip_rail_miles']} rail miles**",
         f"- **Est. Land & Pre-Cruise Cost:** **${plan['land_grand_total_usd']:,.2f}** (**${plan['per_person_land_cost_usd']:,.2f}/person**)\n",
-        "| Day | Date | Phase | Location | Daily Plan | Overnight |",
-        "| :---: | :--- | :--- | :--- | :--- | :--- |"
     ]
     daily_overview = sorted(plan["daily_overview"], key=lambda item: item["trip_date"])
+    lodging_stays: list[dict[str, Any]] = []
+    for day_number, item in enumerate(daily_overview, start=1):
+        overnight = item["overnight"].strip()
+        if lodging_stays and lodging_stays[-1]["overnight"] == overnight:
+            lodging_stays[-1]["days"].append(day_number)
+        else:
+            lodging_stays.append({"overnight": overnight, "days": [day_number]})
+
+    lines.extend([
+        "### 🛏️ Lodging by Consecutive Stay",
+        "*Each row represents one continuous stay; day labels show where you sleep each night.*\n",
+        "| Night-by-night plan | Overnight city / vessel and lodging |",
+        "| :--- | :--- |",
+    ])
+    for stay in lodging_stays:
+        day_labels = "; ".join(
+            f"Day {day_number}: {stay['overnight']}"
+            for day_number in stay["days"]
+        )
+        lines.append(f"| {day_labels} | {stay['overnight']} |")
+
+    lines.extend([
+        "\n### 📅 Daily Plan\n",
+        "| Day | Date | Phase | Location | Daily Plan | Overnight |",
+        "| :---: | :--- | :--- | :--- | :--- | :--- |",
+    ])
     for day_number, item in enumerate(daily_overview, start=1):
         lines.append(
             f"| {day_number} | {item['trip_date']} | {item['phase']} | {item['location']} | "
-            f"{item['daily_plan']} | {item['overnight']} |"
+            f"Day {day_number} — {item['location']}: {item['daily_plan']} | {item['overnight']} |"
         )
 
     lines.extend([
