@@ -40,6 +40,20 @@ CURATED_BOOKING_SOURCES = [
     ("Alaska Railroad - official reservations and rail tours", "https://www.alaskarailroad.com/"),
 ]
 
+CURATED_LODGING_SOURCES = {
+    "harbor 360 hotel": "https://harbor360hotel.com/",
+    "harbor 360 hotel seward": "https://harbor360hotel.com/",
+    "hotel seward": "https://hotelsewardalaska.com/",
+    "breeze inn": "https://breezeinn.com/",
+    "resurrection lodge on the bay": "https://resurrectionlodge.com/",
+    "denali princess wilderness lodge": "https://www.princesslodges.com/denali-princess-wilderness-lodge-fact-sheet-9/",
+    "denali park village": "https://www.denaliparkvillage.com/",
+    "hotel captain cook": "https://captaincook.com/",
+    "the hotel captain cook": "https://captaincook.com/",
+    "anchorage marriott downtown": "https://www.marriott.com/en-us/hotels/ancdt-anchorage-marriott-downtown/overview/",
+    "historic anchorage hotel": "https://www.historicanchoragehotel.com/",
+}
+
 
 def normalize_https_url(value: str | None) -> str | None:
     if not isinstance(value, str) or not value.strip():
@@ -332,6 +346,59 @@ def _canonicalize_lodging_hub_labels(
             option.hub_city = matches[0]
 
 
+def _lodging_property_link(property_name: str) -> str:
+    property_key = " ".join(re.findall(r"[a-z0-9]+", property_name.casefold()))
+    url = CURATED_LODGING_SOURCES.get(property_key)
+    if not url:
+        return escape(property_name, quote=False)
+    return (
+        f"<a href='{escape(url, quote=True)}' target='_blank' "
+        f"rel='noopener noreferrer'>{escape(property_name, quote=False)}</a>"
+    )
+
+
+def _format_lodging_dates(daily_overview: list[dict], hub_city: str) -> str:
+    hub_key = _hub_label_key(hub_city)
+    stay_dates = []
+    for day in daily_overview:
+        overnight = str(day.get("overnight", ""))
+        overnight_city = re.split(r"\s+[—–-]\s+", overnight, maxsplit=1)[0]
+        overnight_key = _hub_label_key(overnight_city)
+        if not (
+            overnight_key == hub_key
+            or hub_key.startswith(f"{overnight_key} ")
+            or overnight_key.startswith(f"{hub_key} ")
+        ):
+            continue
+        try:
+            stay_dates.append(date.fromisoformat(str(day["trip_date"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    if not stay_dates:
+        return ""
+
+    stay_dates = sorted(set(stay_dates))
+    ranges = []
+    range_start = range_end = stay_dates[0]
+    for current in stay_dates[1:]:
+        if current == range_end + timedelta(days=1):
+            range_end = current
+            continue
+        ranges.append(_format_date_range(range_start, range_end))
+        range_start = range_end = current
+    ranges.append(_format_date_range(range_start, range_end))
+    return " and ".join(ranges)
+
+
+def _format_date_range(start: date, end: date) -> str:
+    if start == end:
+        return f"{start.strftime('%B')} {start.day}"
+    if start.year == end.year and start.month == end.month:
+        return f"{start.strftime('%B')} {start.day}–{end.day}"
+    return f"{start.strftime('%B')} {start.day}–{end.strftime('%B')} {end.day}"
+
+
 def planner_node(state: PlannerState) -> dict:
     cfg = normalize_trip_config(state["config"])
     l_cfg = cfg["lodging_config"]
@@ -422,7 +489,7 @@ def planner_node(state: PlannerState) -> dict:
     - Return exactly one `daily_overview` entry for every calendar date from 2027-05-23 through 2027-06-07 inclusive (16 dates).
     - Include Vancouver pre-cruise travel, the May 24 embarkation, every cruise day and port, Whittier disembarkation, every land day, and the June 7 flight home.
     - Cruise schedule: May 24 embark Vancouver; May 25 Inside Passage; May 26 Ketchikan; May 27 Juneau; May 28 Skagway; May 29 Glacier Bay and Icy Strait Point; May 30 Hubbard Glacier; May 31 disembark Whittier.
-    - Each entry must state the date, phase, location, a concise but useful day's plan, and where the group sleeps that night. Format `overnight` as the overnight city or vessel followed by the specific property when known (for example, `Seward — Seward Chinook Waterfront Lodge`); avoid generic values such as `Seward Lodging`. Repeat the same overnight value on every consecutive date spent at that stay. Do not combine dates into multi-day entries.
+    - Each entry must state the date, phase, location, a concise but useful day's plan, and where the group sleeps that night. Format `overnight` as the overnight city or vessel followed by the specific property when known (for example, `Seward — Harbor 360 Hotel`); avoid generic values such as `Seward Lodging`. Repeat the same overnight value on every consecutive date spent at that stay. Do not combine dates into multi-day entries.
 
     DYNAMIC LAND ITINERARY AND ROUTING:
     - Keep the configured cruise schedule, land dates, total land-night count, group size, budget cap, rental-car preference, and non-location-specific pickup/drop-off logistics.
@@ -431,6 +498,7 @@ def planner_node(state: PlannerState) -> dict:
     - Route descriptions or named stops in the existing rental notes and must-haves are legacy preferences when they conflict with the active list: do not visit a removed location or recreate the former fixed route. Do not include removed locations in itinerary days, lodging, transit stops, or activities. Mention an inactive place only when it is an unavoidable transit endpoint required by the configured rental logistics, and do not treat it as a hub or overnight.
     - Allocate overnight stays only among active hubs; do not recommend lodging for a removed location. Add any routing compromise or infeasible car constraint to `logistics_warnings`.
     - Keep multi-night land hubs consolidated in the detailed itinerary. Provide exactly {l_cfg['options_per_hub']} lodging options for each required lodging group above, and no other lodging options. Group options together under their exact `hub_city`.
+    - Use real, currently operating lodging properties; do not invent property names, room categories, room configurations, policies, or amenities. Treat rooming and rates for {cfg['group_size']} adults as items to confirm directly, not guaranteed availability.
     - Recalculate transit days, locations, driving/rail totals, and rental status from the selected route. Do not reuse stale mileage or route details from an earlier itinerary.
 
     TRANSIT LOG: For every movement, populate `coming_from`, `going_to`, `leg_miles` (for that leg only), `travel_duration`, `schedule_window`, and `rental_car_status`.
@@ -660,26 +728,72 @@ def export_node(state: PlannerState) -> dict:
     # 3. Standalone Deep Lodging Guide
     l_lines = [
         f"# 🏨 Alaska 2027 Deep Lodging Guide ({plan['group_size']} Adults)",
-        f"*Run: `{run_tag}` — Edit `lodging_config` in `trip_config.yaml` to explore different room setups or price tiers.*\n",
-        "| Hub | Nights | Property Name | Style & Room Setup | Est. Nightly (Group) | Est. Hub Total | Top Pick? |",
-        "| :--- | :---: | :--- | :--- | ---: | ---: | :---: |"
+        f"*Run: `{run_tag}` — One top pick per location, with alternatives and direct property links below.*\n",
+        "*Rates and room availability are not live quotes; confirm current pricing and occupancy for the full group directly with each property.*\n",
+        "| Stay | Recommended property | Why it fits |",
+        "| :--- | :--- | :--- |"
     ]
-    for l in plan["deep_lodging_guide"]:
-        star = "⭐ YES" if l["is_top_advisor_pick"] else "Option"
-        l_lines.append(f"| {l['hub_city']} | {l['nights_in_hub']} | **{l['property_name']}** | {l['category']} ({l['room_setup_for_5']}) | ${l['est_nightly_group_usd']:,.0f} | ${l['est_hub_stay_total_usd']:,.0f} | {star} |")
+    lodging_by_hub: dict[str, list[dict]] = {}
+    for lodging in plan["deep_lodging_guide"]:
+        lodging_by_hub.setdefault(lodging["hub_city"], []).append(lodging)
 
-    current_hub = ""
-    for l in plan["deep_lodging_guide"]:
-        if l["hub_city"] != current_hub:
-            current_hub = l["hub_city"]
-            l_lines.append(f"\n---\n## 📍 {current_hub} ({l['nights_in_hub']} Night{'s' if l['nights_in_hub'] != 1 else ''})\n")
-        badge = "⭐ **ADVISOR TOP PICK:** " if l["is_top_advisor_pick"] else "🔹 **Alternative Option:** "
-        l_lines.append(f"### {badge}{l['property_name']}")
-        l_lines.append(f"- **Category & Setup:** {l['category']} — *{l['room_setup_for_5']}*")
-        l_lines.append(f"- **Estimated Cost (5 Adults):** ~${l['est_nightly_group_usd']:,.0f}/night (**${l['est_hub_stay_total_usd']:,.0f}** total)")
-        l_lines.append(f"- **Location & Transit:** {l['location_and_transit']}")
-        l_lines.append(f"- **Pros:** {' | '.join(l['pros'])}")
-        l_lines.append(f"- **Trade-offs & Booking Strategy:** {l['cons_and_booking_tips']}\n")
+    top_picks = {}
+    for hub_city, options in lodging_by_hub.items():
+        top_pick = next(
+            (option for option in options if option["is_top_advisor_pick"]),
+            options[0],
+        )
+        top_picks[hub_city] = top_pick
+        stay_dates = _format_lodging_dates(plan["daily_overview"], hub_city)
+        stay_summary = f"**{hub_city}**"
+        if stay_dates:
+            stay_summary += f"<br>{stay_dates}"
+        nights = top_pick["nights_in_hub"]
+        stay_summary += f"<br>{nights} night{'s' if nights != 1 else ''}"
+        why_it_fits = (top_pick["pros"] or [top_pick["location_and_transit"]])[0]
+        l_lines.append(
+            f"| {stay_summary} | {_lodging_property_link(top_pick['property_name'])} | "
+            f"{why_it_fits.replace('|', '/')} |"
+        )
+
+    for hub_city, options in lodging_by_hub.items():
+        top_pick = top_picks[hub_city]
+        stay_dates = _format_lodging_dates(plan["daily_overview"], hub_city)
+        stay_label = f"{stay_dates} · " if stay_dates else ""
+        nights = top_pick["nights_in_hub"]
+        stay_label += f"{nights} night{'s' if nights != 1 else ''}"
+        if hub_city == "Anchorage" and stay_dates and " and " in stay_dates:
+            stay_label += " total, split reservations"
+        l_lines.append(
+            f"\n---\n## 📍 {hub_city} ({stay_label})\n"
+            f"### ⭐ **ADVISOR TOP PICK:** {_lodging_property_link(top_pick['property_name'])}"
+        )
+
+        l_lines.append(f"- **Style:** {top_pick['category']}")
+        l_lines.append(f"- **Location & Transit:** {top_pick['location_and_transit']}")
+        if top_pick["pros"]:
+            l_lines.append(f"- **Highlights:** {' | '.join(top_pick['pros'])}")
+        l_lines.append(f"- **Booking Notes:** {top_pick['cons_and_booking_tips']}")
+        l_lines.append(
+            f"- **Rates & Rooming:** Confirm current rates and occupancy for "
+            f"{plan['group_size']} adults directly with the property.\n"
+        )
+        alternatives = [option for option in options if option is not top_pick]
+        if alternatives:
+            l_lines.append("### Alternatives\n")
+            for option in alternatives:
+                l_lines.append(
+                    f"#### {_lodging_property_link(option['property_name'])}"
+                )
+                l_lines.append(f"- **Style:** {option['category']}")
+                l_lines.append(f"- **Location & Transit:** {option['location_and_transit']}")
+                if option["pros"]:
+                    l_lines.append(f"- **Highlights:** {' | '.join(option['pros'])}")
+                l_lines.append(f"- **Booking Notes:** {option['cons_and_booking_tips']}")
+                l_lines.append(
+                    f"- **Rates & Rooming:** Confirm current rates and occupancy for "
+                    f"{plan['group_size']} adults directly with the property.\n"
+                )
     save_html("\n".join(l_lines), "Alaska 2027 Deep Lodging Guide", lodg_html, nav_links)
 
     # 4. Standalone Excursions & Fishing Guide
