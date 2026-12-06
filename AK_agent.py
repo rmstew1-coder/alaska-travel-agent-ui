@@ -6,8 +6,11 @@ import shutil
 import webbrowser
 import markdown
 import pandas as pd
-from datetime import datetime
+from collections import Counter
+from datetime import date, datetime, timedelta
+from html import escape
 from typing import TypedDict, List, Dict, Any
+from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, model_validator
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -15,6 +18,25 @@ from ddgs import DDGS
 from langgraph.graph import StateGraph, END
 
 load_dotenv()
+
+CURATED_BOOKING_SOURCES = [
+    ("Ketchikan - Taquan Air Misty Fjords Flightseeing", "https://taquanair.com/tours/misty-fjords-flightseeing/"),
+    ("Juneau - Juneau Whale Watch reservations", "https://www.juneauwhalewatch.com/book-a-tour/"),
+    ("Juneau - Juneau Tours reservations", "https://www.juneautours.com/book-a-tour/"),
+    ("Skagway - White Pass & Yukon Route excursions", "https://wpyr.com/excursions/"),
+    ("Skagway - White Pass Summit booking", "https://wpyr.com/excursions/product/summit-excursion/"),
+    ("Skagway - White Pass Steam Summit booking", "https://wpyr.com/excursions/product/steam-summit-loop-excursion/"),
+    ("Icy Strait Point - official excursion listings", "https://icystraitpoint.com/excursion/"),
+    ("Seward - Fish Seward Alaska 6-pack charters", "https://fishsewardalaska.com/"),
+    ("Seward - Fish Seward Alaska online reservations", "https://fareharbor.com/embeds/book/fishsewardalaska/?full-items=yes"),
+    ("Denali - NPS transit bus information", "https://www.nps.gov/dena/planyourvisit/shuttles.htm"),
+    ("Denali - Reserve Denali transit reservations", "https://reservedenali.ahlsmsworld.com/ReserveDenali/Plan-Your-Trip/"),
+    ("Girdwood - Alaska Wildlife Conservation Center tours", "https://alaskawildlife.org/education/tours/"),
+    ("Anchorage - Anchorage Trolley one-hour tour", "https://anchoragetrolley.com/tours/one-hour-tour/"),
+    ("Anchorage - Alaska Native Heritage Center tickets", "https://www.alaskanative.net/ticket-order/"),
+    ("Anchorage - Anchorage Museum admission tickets", "https://ancm.ticketapp.org/portal/pages/tickets"),
+    ("Alaska Railroad - official reservations and rail tours", "https://www.alaskarailroad.com/"),
+]
 
 def load_trip_config(config_path: str = "trip_config.yaml") -> Dict[str, Any]:
     if not os.path.exists(config_path):
@@ -55,10 +77,13 @@ class DeepLodgingOption(BaseModel):
 class DetailedExcursionOption(BaseModel):
     location_name: str
     phase: str
+    activity_date: date = Field(description="Primary planned date for this activity, as a calendar date in 2027")
     date_window: str
     excursion_title: str
     booking_channel: str
     operator_examples: str
+    booking_url: str = Field(description="Required HTTPS booking or reservation URL copied exactly from a research result")
+    booking_details: str = Field(description="Specific steps for booking, including which operator or site to use, reservation timing, and relevant policies")
     duration_and_activity_level: str
     est_per_person_usd: float
     est_group_total_usd: float
@@ -78,10 +103,17 @@ class ItinerarySegment(BaseModel):
     key_highlights: List[str]
     group_land_cost_usd: float
 
+class DailyItineraryOverview(BaseModel):
+    trip_date: date
+    phase: str
+    location: str
+    daily_plan: str
+    overnight: str
+
 class FullAlaskaPlan(BaseModel):
     trip_title: str
     executive_overview: str
-    selected_option_summary: str = Field(description="Which routing option (A, B, or C) is used in the primary schedule and why")
+    daily_overview: List[DailyItineraryOverview]
     total_van_rental_days: int
     total_trip_driving_miles: int = Field(description="Total self-driven miles for the entire land portion")
     total_trip_rail_miles: int = Field(description="Total train miles for the entire land portion")
@@ -90,7 +122,7 @@ class FullAlaskaPlan(BaseModel):
     land_grand_total_usd: float = Field(default=0.0)
     per_person_land_cost_usd: float = Field(default=0.0)
     flight_comparison: List[FlightOption]
-    step_by_step_transit_log: List[TransitLegDetail] = Field(description="Every single transit leg across all 15 days with explicit Coming From, Going To, Leg Miles, Duration, and Schedule")
+    step_by_step_transit_log: List[TransitLegDetail] = Field(description="Every single transit leg across the full trip with explicit Coming From, Going To, Leg Miles, Duration, and Schedule")
     deep_lodging_guide: List[DeepLodgingOption]
     deep_excursions_guide: List[DetailedExcursionOption]
     logistics_warnings: List[str] = Field(default_factory=list)
@@ -105,6 +137,7 @@ class FullAlaskaPlan(BaseModel):
 class PlannerState(TypedDict):
     config: Dict[str, Any]
     research_context: str
+    verified_booking_urls: List[str]
     plan_data: dict
     itinerary_html: str
     transit_html: str
@@ -119,31 +152,67 @@ resilient_planner_llm = primary_llm.with_fallbacks([fallback_llm])
 def research_node(state: PlannerState) -> dict:
     print("🔍 Researching Avis Whittier pickup, mileage, Denali Star timetables, lodging & excursions...")
     queries = [
-        "Avis Whittier Alaska cruise terminal hours minivan Anchorage",
-        "Whittier to Seward driving distance miles Anton Anderson tunnel",
-        "Alaska Railroad Denali Star timetable Anchorage Denali",
-        "Seward Alaska 6 pack halibut charter rates license",
-        "Seward Girdwood Denali Anchorage cabins lodges group rates"
+        ("Avis Whittier Alaska cruise terminal hours minivan Anchorage", False),
+        ("Whittier to Seward driving distance miles Anton Anderson tunnel", False),
+        ("Alaska Railroad Denali Star timetable Anchorage Denali", False),
+        ("Seward Alaska 6 pack halibut charter rates license", False),
+        ("Seward Girdwood Denali Anchorage cabins lodges group rates", False),
+        ("official Ketchikan Alaska excursion operator booking Taquan Air bear viewing kayak fishing", True),
+        ("official Juneau Alaska whale watching glacier excursion operator booking", True),
+        ("official Skagway Alaska White Pass railway dog sled excursion booking", True),
+        ("official Icy Strait Point Alaska whale watching bear viewing zipline excursion booking", True),
+        ("official Seward Alaska fishing charter Kenai Fjords boat tour booking", True),
+        ("official Girdwood Anchorage Alaska Alyeska tram wildlife conservation center tour booking", True),
+        ("official Denali National Park tour transit bus reservation booking 2027", True),
+        ("official Anchorage Alaska tour booking Anchorage trolley cultural activities", True),
+        ("Alaska Railroad official Denali Star reservation booking", True),
     ]
     notes = []
+    booking_urls = []
     with DDGS() as ddgs:
-        for q in queries:
+        for q, is_booking_query in queries:
             try:
-                for r in ddgs.text(q, max_results=2):
-                    notes.append(f"[{q}] {r.get('title')}: {r.get('body')}")
+                for r in ddgs.text(q, max_results=5):
+                    url = r.get("href") or r.get("url") or r.get("link")
+                    if not url:
+                        continue
+                    parsed_url = urlsplit(url)
+                    hostname = (parsed_url.hostname or "").lower()
+                    if (
+                        parsed_url.scheme != "https"
+                        or not hostname
+                        or hostname == "bing.com"
+                        or hostname.endswith((".bing.com", ".doubleclick.net"))
+                    ):
+                        continue
+                    notes.append(f"[{q}] {r.get('title')} ({url}): {r.get('body')}")
+                    if is_booking_query:
+                        booking_urls.append(url)
                 time.sleep(0.8)
             except Exception:
                 pass
-    return {"research_context": "\n".join(notes) or "Use verified late-May/early-June 2027 Alaska rates, Avis Whittier harbor hours, and Denali Star timetables."}
+    for label, url in CURATED_BOOKING_SOURCES:
+        notes.append(f"[Verified booking source] {label}: {url}")
+        booking_urls.append(url)
+    return {
+        "research_context": "\n".join(notes) or "No web research results were available.",
+        "verified_booking_urls": list(dict.fromkeys(booking_urls)),
+    }
 
 def planner_node(state: PlannerState) -> dict:
     cfg = state["config"]
     l_cfg = cfg["lodging_config"]
     e_cfg = cfg["excursions_config"]
-    print("🗺️  Building crystal-clear routing comparison, leg-by-leg transit tables, lodging & excursions...")
+    required_excursion_locations = "\n".join(
+        f"- {stop['name']} ({stop['phase']}; {stop['date_window']}): exactly {e_cfg['options_per_port_or_hub']} options"
+        for stop in e_cfg["locations"]
+    )
+    if not state["verified_booking_urls"]:
+        raise ValueError("Excursion research returned no HTTPS booking URLs; refusing to generate unverified links.")
+    print("🗺️  Building the primary itinerary, leg-by-leg transit tables, lodging & excursions...")
 
     prompt = f"""
-    You are an elite, detail-obsessed Alaska travel logistics planner building a 15-day trip (May 23 – June 7, 2027)
+    You are an elite, detail-obsessed Alaska travel logistics planner building a 16-calendar-day trip from May 23 through June 7, 2027
     for {cfg['group_size']} adults. Eliminate all ambiguity around where the group is coming from, where they are going,
     exact leg miles vs. total trip miles, and exact train/drive durations.
 
@@ -164,22 +233,71 @@ def planner_node(state: PlannerState) -> dict:
     - {chr(10).join(cfg.get("must_haves", []))}
     - Budget Cap: ${cfg["land_budget_cap_usd"]:,.2f} total.
 
-    STRICT TRANSIT & ROUTING CLARITY RULES:
-    0. **OPTION 2 IS LOCKED IN FOR ALL PRIMARY SCHEDULES (`segments`, `step_by_step_transit_log`, `selected_option_summary`):**
-       - Mon May 31: Disembark Whittier -> Pick up 7-pax Avis Minivan at Whittier Harbor (Day 1 of 4) -> 9:00 AM Anton Anderson Tunnel -> Drive directly Whittier to Seward (~90 mi / 2h, zero ANC backtracking) for 2 nights (May 31-June 1).
-       - Tue June 1: Seward full day (6-pack halibut/rockfish charter for 5 adults). Active Avis Van (Day 2 of 4).
-       - Wed June 2: Drive Seward -> Girdwood/Alyeska -> Anchorage (~127 mi / 3h). Stay Girdwood/Anchorage hub (2 nights: June 2-3). Active Avis Van (Day 3 of 4).
-       - Thu June 3: Sightseeing + Drop off Avis Minivan in Anchorage (Day 4 of 4; include 1-way drop fee).
-       - Fri June 4: Board Denali Star Train Anchorage -> Denali (8:20 AM - 4:35 PM, 237 rail mi, 2 nights: June 4-5).
-       - Sat June 5: Denali National Park transit/shuttle bus (car-free).
-       - Sun June 6: Board Denali Star Train Denali -> Anchorage (12:30 PM - 8:00 PM, 237 rail mi, 1 night pre-flight).
-       - Mon June 7: Fly ANC -> Maryland ({cfg["home_airport"]}).
-       - Set `total_van_rental_days` = 4, `total_trip_driving_miles` = ~250, `total_trip_rail_miles` = 474, and list Option C (Avis Whittier Direct) FIRST as LOCKED IN.
-    1. EXPLICIT LEG TABLE (`step_by_step_transit_log`): Every single movement across all 15 days MUST explicitly populate `coming_from`, `going_to`, `leg_miles` (strictly for that single leg!), `travel_duration`, `schedule_window`, and `rental_car_status`.
-    3. CONSOLIDATED MULTI-NIGHT SEGMENTS + DEEP LODGING & EXCURSIONS: Keep 2-night land hubs as single entries and populate {l_cfg['options_per_hub']} lodging options per hub and {e_cfg['options_per_port_or_hub']} excursion/activity options per cruise port and land hub (including Seward 6-pack fishing charter).
+    DAILY EXECUTIVE SUMMARY:
+    - Return exactly one `daily_overview` entry for every calendar date from 2027-05-23 through 2027-06-07 inclusive (16 dates).
+    - Include Vancouver pre-cruise travel, the May 24 embarkation, every cruise day and port, Whittier disembarkation, every land day, and the June 7 flight home.
+    - Cruise schedule: May 24 embark Vancouver; May 25 Inside Passage; May 26 Ketchikan; May 27 Juneau; May 28 Skagway; May 29 Glacier Bay and Icy Strait Point; May 30 Hubbard Glacier; May 31 disembark Whittier.
+    - Each entry must state the date, phase, location, a concise but useful day's plan, and where the group sleeps that night. Do not combine dates into multi-day entries.
+
+    PRIMARY TRANSIT ROUTE:
+    - Mon May 31: Disembark Whittier, pick up a 7-passenger Avis minivan at Whittier Harbor, pass through the 9:00 AM Anton Anderson Tunnel window, and drive directly to Seward (~90 mi / 2h) for 2 nights (May 31-June 1).
+    - Tue June 1: Seward full day (6-pack halibut/rockfish charter for 5 adults). Active Avis van (Day 2 of 4).
+    - Wed June 2: Drive Seward -> Girdwood/Alyeska -> Anchorage (~127 mi / 3h). Stay in the Girdwood/Anchorage hub for 2 nights (June 2-3). Active Avis van (Day 3 of 4).
+    - Thu June 3: Sightseeing and return the Avis minivan in Anchorage (Day 4 of 4; include the one-way drop fee).
+    - Fri June 4: Board the Denali Star Train Anchorage -> Denali (8:20 AM - 4:35 PM, 237 rail mi, 2 nights: June 4-5).
+    - Sat June 5: Denali National Park transit/shuttle bus (car-free).
+    - Sun June 6: Board the Denali Star Train Denali -> Anchorage (12:30 PM - 8:00 PM, 237 rail mi, 1 night pre-flight).
+    - Mon June 7: Fly ANC -> Maryland ({cfg["home_airport"]}).
+    - Set `total_van_rental_days` = 4, `total_trip_driving_miles` = ~250, and `total_trip_rail_miles` = 474.
+    TRANSIT LOG: For every movement, populate `coming_from`, `going_to`, `leg_miles` (for that leg only), `travel_duration`, `schedule_window`, and `rental_car_status`.
+    ITINERARY: Keep multi-night land hubs as single entries and provide {l_cfg['options_per_hub']} lodging options per hub.
+    EXCURSIONS: Return exactly {e_cfg['options_per_port_or_hub']} distinct activities for EACH required location below; do not reduce this to one top pick per location or merge locations:
+    {required_excursion_locations}
+    Every entry must use the exact location name above, have an `activity_date` within its `date_window`, and have a unique title for that location. Include a concrete operator, useful booking steps/policies/lead time, and an HTTPS booking URL copied exactly from the verified booking URLs in the research context. Never invent or omit a URL. Choose a different activity if the research has no booking URL for the proposed one.
     """
 
     result: FullAlaskaPlan = resilient_planner_llm.invoke(prompt)
+    expected_dates = {
+        date(2027, 5, 23) + timedelta(days=offset)
+        for offset in range(16)
+    }
+    daily_dates = [item.trip_date for item in result.daily_overview]
+    if len(daily_dates) != len(expected_dates) or set(daily_dates) != expected_dates:
+        raise ValueError("The daily overview must contain exactly one entry for every date from May 23 through June 7, 2027.")
+
+    excursion_counts = Counter(item.location_name for item in result.deep_excursions_guide)
+    required_count = e_cfg["options_per_port_or_hub"]
+    incomplete_locations = [
+        stop["name"]
+        for stop in e_cfg["locations"]
+        if excursion_counts[stop["name"]] != required_count
+    ]
+    if incomplete_locations:
+        raise ValueError(
+            f"Expected exactly {required_count} excursion options for each required location; "
+            f"invalid counts for: {', '.join(incomplete_locations)}."
+        )
+
+    verified_urls = {url.rstrip("/") for url in state["verified_booking_urls"]}
+    for excursion in result.deep_excursions_guide:
+        parsed_url = urlsplit(excursion.booking_url)
+        if (
+            parsed_url.scheme != "https"
+            or not parsed_url.hostname
+            or excursion.booking_url.rstrip("/") not in verified_urls
+        ):
+            raise ValueError(
+                f"Excursion booking URL must be an HTTPS URL found in the research results: "
+                f"{excursion.excursion_title} ({excursion.booking_url})."
+            )
+    for stop in e_cfg["locations"]:
+        titles = [
+            item.excursion_title
+            for item in result.deep_excursions_guide
+            if item.location_name == stop["name"]
+        ]
+        if len(set(titles)) != len(titles):
+            raise ValueError(f"Excursion options for {stop['name']} must have distinct titles.")
     return {"plan_data": result.model_dump()}
 
 HTML_CSS = """
@@ -254,17 +372,18 @@ def export_node(state: PlannerState) -> dict:
         f"*Generated: {timestamp} | Run Folder: `{run_tag}`*\n",
         "## 📋 Executive Summary (At-a-Glance)\n",
         f"{plan['executive_overview']}\n",
-        f"- **Travelers:** {plan['group_size']} Adults | **Duration:** 15 Days (May 23 – June 7, 2027)",
-        f"- **Active Routing Plan:** {plan['selected_option_summary']} ",
+        f"- **Travelers:** {plan['group_size']} Adults | **Trip dates:** May 23 – June 7, 2027 (16 calendar days)",
         f"- **Entire Land Trip Totals:** **{plan['total_trip_driving_miles']} driving miles** ({plan['total_van_rental_days']} van rental days) + **{plan['total_trip_rail_miles']} rail miles**",
         f"- **Est. Land & Pre-Cruise Cost:** **${plan['land_grand_total_usd']:,.2f}** (**${plan['per_person_land_cost_usd']:,.2f}/person**)\n",
-        "| Dates | Nights | Segment / Hub | Top Lodging / Vessel | Transport | Est. Group Cost |",
-        "| :--- | :---: | :--- | :--- | :--- | ---: |"
+        "| Day | Date | Phase | Location | Daily Plan | Overnight |",
+        "| :---: | :--- | :--- | :--- | :--- | :--- |"
     ]
-    for s in plan["segments"]:
-        n_str = str(s["nights"]) if s["nights"] > 0 else "—"
-        c_str = f"${s['group_land_cost_usd']:,.0f}" if s["group_land_cost_usd"] > 0 else "Cruise Fare"
-        lines.append(f"| {s['date_span']} | {n_str} | **{s['headline']}** | {s['lodging_or_ship']} | {s['transport_summary']} | {c_str} |")
+    daily_overview = sorted(plan["daily_overview"], key=lambda item: item["trip_date"])
+    for day_number, item in enumerate(daily_overview, start=1):
+        lines.append(
+            f"| {day_number} | {item['trip_date']} | {item['phase']} | {item['location']} | "
+            f"{item['daily_plan']} | {item['overnight']} |"
+        )
 
     lines.extend([
         "\n---\n## ✈️ Open-Jaw Flights (Maryland → Vancouver YVR / Anchorage ANC → Maryland)\n",
@@ -296,8 +415,8 @@ def export_node(state: PlannerState) -> dict:
 
     # 2. Dedicated Transit, Driving & Rail Logistics Guide
     t_lines = [
-        "# 🚐 Alaska 2027 Transit, Driving & Rail Logistics Guide (Option 2 Locked In)",
-        f"*Run: `{run_tag}` — Locked-In Route: Avis 7-Passenger Minivan (Whittier Direct -> Anchorage) + Round-Trip Denali Star Train.*\n",
+        "# 🚐 Alaska 2027 Transit, Driving & Rail Logistics Guide",
+        f"*Run: `{run_tag}` — Primary route: Avis 7-Passenger Minivan (Whittier Direct -> Anchorage) + Round-Trip Denali Star Train.*\n",
         "## ⏱️ Leg-by-Leg Movement & Timetable Log\n",
         "*Note: **Leg Miles** shows the exact distance for that single point-to-point movement.*\n",
         "| Date | Mode | Coming From | Going To | Leg Miles | Duration | Schedule Window | Rental Car Status | Key Logistics Note |",
@@ -339,23 +458,33 @@ def export_node(state: PlannerState) -> dict:
     # 4. Standalone Excursions & Fishing Guide
     e_lines = [
         f"# 🧭 Alaska 2027 Excursions, Fishing & Land Activities Guide ({plan['group_size']} Adults)",
-        f"*Run: `{run_tag}` — Comparing NCL Ship Excursions vs. Independent Local Operators, Guided Fishing Charters & Land Activities.*\n",
-        "| Phase | Port / Hub | Excursion / Activity | Booking Channel | Est. Per Person | Est. Group (5) | Top Pick? |",
-        "| :--- | :--- | :--- | :--- | ---: | ---: | :---: |"
+        f"*Run: `{run_tag}` — Chronological activities with booking details and verified reservation links.*\n",
+        "| Date | Phase | Port / Hub | Excursion / Activity | Booking Channel | Est. Per Person | Est. Group (5) | Top Pick? |",
+        "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | :---: |"
     ]
-    for ex in plan["deep_excursions_guide"]:
+    excursions = sorted(plan["deep_excursions_guide"], key=lambda ex: ex["activity_date"])
+    for ex in excursions:
         star = "⭐ YES" if ex["is_top_advisor_pick"] else "Option"
-        e_lines.append(f"| {ex['phase']} | {ex['location_name']} | **{ex['excursion_title']}** | {ex['booking_channel']} | ${ex['est_per_person_usd']:,.0f} | ${ex['est_group_total_usd']:,.0f} | {star} |")
+        e_lines.append(f"| {ex['activity_date']} | {ex['phase']} | {ex['location_name']} | **{ex['excursion_title']}** | {ex['booking_channel']} | ${ex['est_per_person_usd']:,.0f} | ${ex['est_group_total_usd']:,.0f} | {star} |")
 
     current_loc = ""
-    for ex in plan["deep_excursions_guide"]:
+    for ex in excursions:
         loc_header = f"{ex['location_name']} ({ex['phase']} — {ex['date_window']})"
         if loc_header != current_loc:
             current_loc = loc_header
             e_lines.append(f"\n---\n## 📍 {loc_header}\n")
         badge = "⭐ **ADVISOR TOP PICK:** " if ex["is_top_advisor_pick"] else "🔹 **Alternative Option:** "
         e_lines.append(f"### {badge}{ex['excursion_title']}")
-        e_lines.append(f"- **Channel & Operators:** **{ex['booking_channel']}** ({ex['operator_examples']})")
+        e_lines.append(f"- **Activity Date:** {ex['activity_date']}")
+        e_lines.append(f"- **Booking Channel & Operator:** **{ex['booking_channel']}** ({ex['operator_examples']})")
+        booking_url = ex.get("booking_url")
+        parsed_url = urlsplit(booking_url) if booking_url else None
+        if parsed_url and parsed_url.scheme in {"http", "https"} and parsed_url.hostname:
+            operator_label = escape(ex["operator_examples"], quote=False)
+            e_lines.append(f'- **Booking Link:** <a href="{escape(booking_url, quote=True)}" target="_blank" rel="noopener noreferrer">Book with {operator_label}</a>')
+        else:
+            e_lines.append("- **Booking Link:** No verified direct booking URL available.")
+        e_lines.append(f"- **How to Book:** {ex['booking_details']}")
         e_lines.append(f"- **Duration & Pace:** {ex['duration_and_activity_level']}")
         e_lines.append(f"- **Estimated Cost:** ~${ex['est_per_person_usd']:,.0f}/person (**${ex['est_group_total_usd']:,.0f}** group total)")
         e_lines.append(f"- **Pros & Highlights:** {' | '.join(ex['pros'])}")
@@ -368,7 +497,7 @@ def export_node(state: PlannerState) -> dict:
     transit_df = pd.DataFrame(plan["step_by_step_transit_log"])
     lodging_df = pd.DataFrame(plan["deep_lodging_guide"])
     lodging_df["pros"] = lodging_df["pros"].apply(lambda x: " | ".join(x))
-    excursions_df = pd.DataFrame(plan["deep_excursions_guide"])
+    excursions_df = pd.DataFrame(excursions)
     excursions_df["pros"] = excursions_df["pros"].apply(lambda x: " | ".join(x))
     flights_df = pd.DataFrame(plan["flight_comparison"])
 
@@ -403,7 +532,6 @@ if __name__ == "__main__":
     plan = final_state["plan_data"]
 
     print(f"\n✅ {plan['trip_title']}")
-    print(f"🚐 Active Plan: {plan['selected_option_summary']}")
     print(f"📏 Entire Land Trip: {plan['total_trip_driving_miles']} driving mi + {plan['total_trip_rail_miles']} rail mi")
     print(f"💰 Land Total: ${plan['land_grand_total_usd']:,.2f} (${plan['per_person_land_cost_usd']:,.2f}/person)")
     webbrowser.open("file://" + os.path.abspath(final_state["itinerary_html"]))

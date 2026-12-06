@@ -8,7 +8,7 @@ land_budget_cap_usd: 20000.0
 
 rental_car_company: "Avis Car Rental (Whittier Harbor Direct Pickup -> Anchorage Drop-Off)"
 rental_car_notes: >-
-  Option 2 Locked In: Walk off Norwegian Jade in Whittier on Mon, May 31 and pick up a 7-passenger Avis minivan
+  Walk off Norwegian Jade in Whittier on Mon, May 31 and pick up a 7-passenger Avis minivan
   directly at Whittier Harbor (9:00 AM Anton Anderson Tunnel window, zero backtracking to ANC).
   Drive Whittier -> Seward (2 nights) -> Girdwood/Alyeska -> Drop off Avis minivan in Anchorage on Thu, June 3 (4 rental days).
 
@@ -46,6 +46,31 @@ lodging_config:
 
 excursions_config:
   options_per_port_or_hub: 4
+  locations:
+    - name: Ketchikan
+      phase: Cruise Port
+      date_window: "May 26, 2027"
+    - name: Juneau
+      phase: Cruise Port
+      date_window: "May 27, 2027"
+    - name: Skagway
+      phase: Cruise Port
+      date_window: "May 28, 2027"
+    - name: Icy Strait Point
+      phase: Cruise Port
+      date_window: "May 29, 2027"
+    - name: Seward
+      phase: Land Hub
+      date_window: "June 1, 2027"
+    - name: Girdwood / Anchorage
+      phase: Land Hub
+      date_window: "June 2-3, 2027"
+    - name: Denali National Park
+      phase: Land Hub
+      date_window: "June 5, 2027"
+    - name: Anchorage
+      phase: Land Hub
+      date_window: "June 6, 2027"
   activity_interests:
     - "Guided sportfishing for 5 adults (private 6-pack saltwater halibut/rockfish charter in Seward OR half-day port fishing in Ketchikan/Icy Strait Point)"
     - "Wildlife viewing (whales, bears, puffins, moose, caribou)"
@@ -67,7 +92,7 @@ must_haves:
   - "Executive Summary at-a-glance table at the very top of the Master Itinerary"
   - "Complete door-to-door itinerary starting in Maryland (May 23) and ending in Maryland (June 7)"
   - "Consolidate 2+ night land stays into single entries showing night count and Day 1 vs Day 2 plans"
-  - "Option 2 Locked In: 4-day Avis minivan (Whittier -> Seward -> Girdwood -> Anchorage drop-off) + Round-Trip Denali Star train (Anchorage <-> Denali, June 4-6)"
+  - "Use the primary route: 4-day Avis minivan (Whittier -> Seward -> Girdwood -> Anchorage drop-off) + Round-Trip Denali Star train (Anchorage <-> Denali, June 4-6)"
   - "Include a dedicated guided fishing option for 5 adults with license and catch-processing notes"
 
 output_itinerary_html: "alaska_2027_itinerary.html"
