@@ -617,6 +617,45 @@ def save_html(md_text: str, title: str, filepath: str, nav_links: Dict[str, str]
     with open(filepath, "w", encoding="utf-8") as f:
         f.write(doc)
 
+
+def _ncl_catalog_excursion(
+    location_name: str,
+    activity_date: date,
+    code: str,
+    slug: str,
+    title: str,
+    duration_and_activity_level: str,
+    adult_starting_rate: float,
+    highlight: str,
+    logistics_note: str,
+    group_size: int,
+) -> dict[str, Any]:
+    return {
+        "location_name": location_name,
+        "phase": "Cruise Port",
+        "activity_date": activity_date,
+        "date_window": f"{activity_date.strftime('%B')} {activity_date.day}, {activity_date.year}",
+        "excursion_title": title,
+        "booking_channel": "NCL Shore Excursion",
+        "operator_examples": "Norwegian Cruise Line",
+        "booking_url": f"https://www.ncl.com/shore-excursions/{code}/{slug}",
+        "booking_details": (
+            f"Review the official NCL listing and confirm this option, price, and "
+            f"departure time are available for the May {activity_date.day} Norwegian Jade call."
+        ),
+        "duration_and_activity_level": duration_and_activity_level,
+        "est_per_person_usd": adult_starting_rate,
+        "est_group_total_usd": adult_starting_rate * group_size,
+        "pros": [highlight],
+        "cons_and_logistics": (
+            f"NCL public adult starting rate checked Dec 6, 2026; confirm current "
+            f"fare and sailing availability in My NCL. {logistics_note}"
+        ),
+        "is_top_advisor_pick": False,
+        "is_ncl_catalog_option": True,
+    }
+
+
 def export_node(state: PlannerState) -> dict:
     cfg = state["config"]
     plan = state["plan_data"]
@@ -815,20 +854,83 @@ def export_node(state: PlannerState) -> dict:
         f"# 🧭 Alaska 2027 Excursions, Fishing & Land Activities Guide ({plan['group_size']} Adults)",
         f"*Run: `{run_tag}` — Cruise-port options are compared below; full details for cruise and land activities follow.*\n",
         "## 🛳️ Cruise-Port Excursion Comparison\n",
-        "*NCL-marked options are offered through Norwegian Cruise Line; other booking channels are direct or independent operators.*\n",
+        "*NCL catalog options are public listings, not confirmation of availability for this sailing; confirm inventory, departure times, and current fares in My NCL.*\n",
         "<div class='table-wrap'>",
         "<table class='excursion-overview'>",
         "<thead><tr><th>Port / date</th><th>Excursion</th><th>Booking channel</th><th>Top pick / why it fits</th></tr></thead>",
         "<tbody>",
     ]
     excursions = sorted(plan["deep_excursions_guide"], key=lambda ex: ex["activity_date"])
+    group_size = plan["group_size"]
+    ncl_catalog_excursions = [
+        _ncl_catalog_excursion(
+            "Juneau", date(2027, 5, 27), "JNU_55", "Mendenhall-Glacier-Explorer",
+            "Mendenhall Glacier Explorer", "3 hours | Activity level 1 (Easy)",
+            89.99, "Compact road-access visit for glacier viewpoints and nearby trails.",
+            "Visitor-center hours may vary with the ship call.", group_size,
+        ),
+        _ncl_catalog_excursion(
+            "Juneau", date(2027, 5, 27), "JNU_11", "Whale-Watching-Wildlife-Quest",
+            "Whale Watching & Wildlife Quest", "4 hours | Activity level 1 (Easy)",
+            259.99, "Naturalist-led catamaran cruise focused on humpback whales and other wildlife.",
+            "Wildlife sightings are not guaranteed.", group_size,
+        ),
+        _ncl_catalog_excursion(
+            "Juneau", date(2027, 5, 27), "JNU_12", "Mendenhall-Glacier-Whale-Quest",
+            "Mendenhall Glacier & Whale Quest", "5.5 hours | See NCL listing for activity level",
+            269.99, "Pairs Mendenhall Glacier viewing with a wildlife cruise from Auke Bay.",
+            "Longer duration; confirm the ship-call schedule and visitor-center hours.", group_size,
+        ),
+        _ncl_catalog_excursion(
+            "Juneau", date(2027, 5, 27), "JNU_18", "Mendenhall-Glacier-By-Helicopter-Guided-Walk",
+            "Mendenhall Glacier by Helicopter & Guided Walk",
+            "2.25 hours | Flightseeing and guided glacier walk", 489.99,
+            "Short flightseeing excursion with a helicopter landing and guided glacier walk.",
+            "Weather, aircraft weight limits, and walking requirements apply.", group_size,
+        ),
+        _ncl_catalog_excursion(
+            "Skagway", date(2027, 5, 28), "SGY_01", "White-Pass-Scenic-Railway",
+            "White Pass Scenic Railway", "2.75 hours | Activity level 1 (Easy)",
+            249.99, "A shorter historic railway ride climbing toward White Pass summit scenery.",
+            "Verify train departure time and boarding arrangements for the ship call.", group_size,
+        ),
+        _ncl_catalog_excursion(
+            "Skagway", date(2027, 5, 28), "SGY_76",
+            "White-Pass-Railway-Klondike-Gold-Fields-Panning",
+            "White Pass Railway, Klondike Gold Fields & Panning",
+            "5 hours | Passport required for Canada crossing", 329.99,
+            "Combines White Pass rail scenery, a motorcoach return, and gold panning.",
+            "Requires valid cross-border travel documents; longer port-day commitment.", group_size,
+        ),
+        _ncl_catalog_excursion(
+            "Skagway", date(2027, 5, 28), "SGY_32", "Musher-s-Camp-Gold-Panning",
+            "Musher's Camp & Gold Panning", "2.75 hours | Activity level 1 (Easy)",
+            229.99, "Pairs a musher-camp visit and sled-dog encounter with gold panning.",
+            "Includes some walking and steps; check accessibility needs.", group_size,
+        ),
+        _ncl_catalog_excursion(
+            "Skagway", date(2027, 5, 28), "SGY_49",
+            "White-Pass-Railway-Suspension-Bridge",
+            "White Pass Railway & Suspension Bridge",
+            "5 hours | Passport required for Canada crossing", 299.99,
+            "Combines the scenic railway with a cross-border Yukon suspension-bridge stop.",
+            "Requires valid cross-border travel documents; longer port-day commitment.", group_size,
+        ),
+    ]
+    guide_excursions = sorted(
+        [*excursions, *ncl_catalog_excursions],
+        key=lambda ex: ex["activity_date"],
+    )
     cruise_excursions = [
-        excursion for excursion in excursions
+        excursion for excursion in guide_excursions
         if excursion["phase"] == "Cruise Port"
     ]
     for ex in cruise_excursions:
         reason = (ex["pros"] or [ex["cons_and_logistics"]])[0]
-        recommendation = "⭐ Top pick" if ex["is_top_advisor_pick"] else "Alternative"
+        if ex.get("is_ncl_catalog_option"):
+            recommendation = "NCL catalog option"
+        else:
+            recommendation = "⭐ Top pick" if ex["is_top_advisor_pick"] else "Alternative"
         decision = f"{recommendation} — {reason}"
         booking_channel = ex["booking_channel"]
         booking_channel_html = escape(booking_channel, quote=False)
@@ -851,12 +953,15 @@ def export_node(state: PlannerState) -> dict:
     e_lines.extend(["</tbody>", "</table>", "</div>\n"])
 
     current_loc = ""
-    for ex in excursions:
+    for ex in guide_excursions:
         loc_header = f"{ex['location_name']} ({ex['phase']} — {ex['date_window']})"
         if loc_header != current_loc:
             current_loc = loc_header
             e_lines.append(f"\n---\n## 📍 {loc_header}\n")
-        badge = "⭐ **ADVISOR TOP PICK:** " if ex["is_top_advisor_pick"] else "🔹 **Alternative Option:** "
+        if ex.get("is_ncl_catalog_option"):
+            badge = "🔹 **NCL CATALOG OPTION:** "
+        else:
+            badge = "⭐ **ADVISOR TOP PICK:** " if ex["is_top_advisor_pick"] else "🔹 **Alternative Option:** "
         e_lines.append(f"### {badge}{ex['excursion_title']}")
         e_lines.append(f"- **Activity Date:** {ex['activity_date']}")
         e_lines.append(f"- **Booking Channel & Operator:** **{ex['booking_channel']}** ({ex['operator_examples']})")
